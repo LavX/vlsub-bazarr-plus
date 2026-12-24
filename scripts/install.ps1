@@ -17,6 +17,16 @@ Write-Host ""
 $downloadUrl = if ($env:VLSUB_BAZARR_PLUS_URL) { $env:VLSUB_BAZARR_PLUS_URL } else {
     "https://raw.githubusercontent.com/LavX/vlsub-bazarr-plus/main/vlsubcom.lua"
 }
+$expectedSha256 = $env:VLSUB_BAZARR_PLUS_SHA256
+
+# Require HTTPS for downloads
+if ($downloadUrl -notmatch '^https://') {
+    Write-Host "[ERROR] Download URL must use https:// (got: $downloadUrl)" -ForegroundColor Red
+    if (-not $Force) {
+        Read-Host "Press Enter to exit"
+    }
+    exit 1
+}
 
 # Check PowerShell version
 if ($PSVersionTable.PSVersion.Major -lt 3) {
@@ -86,32 +96,54 @@ if (-not (Test-Path $vlcExtDir)) {
     Write-Host "[OK] Directory exists" -ForegroundColor Green
 }
 
-# Backup existing installation
-$existingFile = "$vlcExtDir\vlsubcom.lua"
-if (Test-Path $existingFile) {
-    Write-Host "Found existing VLSub installation..." -ForegroundColor Blue
-    $timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
-    $backupFile = "$existingFile.backup.$timestamp"
-    try {
-        Copy-Item $existingFile $backupFile
-        Write-Host "[OK] Backup created: vlsubcom.lua.backup.$timestamp" -ForegroundColor Green
-    } catch {
-        Write-Host "[WARNING] Could not create backup: $_" -ForegroundColor Yellow
-    }
-}
-
-# Download the extension
+# Download to a staging temp file first so failed or invalid downloads never overwrite an existing install
 $destinationFile = "$vlcExtDir\vlsubcom.lua"
+$tempFile = [System.IO.Path]::GetTempFileName()
 
 Write-Host "Downloading VLSub Bazarr+..." -ForegroundColor Blue
 Write-Host "From: $downloadUrl" -ForegroundColor Cyan
 
 try {
-    # Use TLS 1.2 for better compatibility
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    # Enforce TLS 1.2 (and TLS 1.3 where supported)
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+    } catch {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    }
 
     $progressPreference = 'Continue'
-    Invoke-WebRequest -Uri $downloadUrl -OutFile $destinationFile -UseBasicParsing
+    Invoke-WebRequest -Uri $downloadUrl -OutFile $tempFile -UseBasicParsing -MaximumRedirection 5 -TimeoutSec 60 -ErrorAction Stop
+
+    # Basic payload sanity check before touching destination
+    $rawContent = Get-Content -Path $tempFile -Raw -ErrorAction Stop
+    if ([string]::IsNullOrWhiteSpace($rawContent) -or ($rawContent -notmatch 'function descriptor\(\)')) {
+        throw "Downloaded file does not appear to be a valid VLSub Lua extension."
+    }
+
+    # Optional SHA-256 verification when VLSUB_BAZARR_PLUS_SHA256 is provided
+    if ($expectedSha256) {
+        $actualSha256 = (Get-FileHash -Path $tempFile -Algorithm SHA256).Hash.ToLowerInvariant()
+        $expectedLower = $expectedSha256.Trim().ToLowerInvariant()
+        if ($actualSha256 -ne $expectedLower) {
+            throw "SHA-256 checksum mismatch (expected $expectedLower, got $actualSha256)."
+        }
+        Write-Host "[OK] SHA-256 checksum verified" -ForegroundColor Green
+    }
+
+    # Backup existing installation only after download and verification succeed
+    if (Test-Path $destinationFile) {
+        Write-Host "Found existing VLSub installation..." -ForegroundColor Blue
+        $timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
+        $backupFile = "$destinationFile.backup.$timestamp"
+        try {
+            Copy-Item $destinationFile $backupFile -ErrorAction Stop
+            Write-Host "[OK] Backup created: vlsubcom.lua.backup.$timestamp" -ForegroundColor Green
+        } catch {
+            Write-Host "[WARNING] Could not create backup: $_" -ForegroundColor Yellow
+        }
+    }
+
+    Move-Item -Path $tempFile -Destination $destinationFile -Force -ErrorAction Stop
 
     Write-Host "[OK] Download successful" -ForegroundColor Green
     Write-Host "[OK] Installation complete" -ForegroundColor Green
@@ -120,8 +152,14 @@ try {
     Write-Host "[ERROR] Download failed: $_" -ForegroundColor Red
     Write-Host "Please check your internet connection and try again." -ForegroundColor Red
     Write-Host "Or download manually from: https://github.com/LavX/vlsub-bazarr-plus" -ForegroundColor Cyan
-    Read-Host "Press Enter to exit"
+    if (-not $Force) {
+        Read-Host "Press Enter to exit"
+    }
     exit 1
+} finally {
+    if (Test-Path $tempFile) {
+        Remove-Item -Path $tempFile -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # Verify installation

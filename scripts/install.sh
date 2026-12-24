@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 echo "================================================"
 echo "VLSub Bazarr+ Installer"
@@ -16,14 +16,35 @@ NC='\033[0m' # No Color
 # Download source: raw file on the fork's default branch.
 # Works before any GitHub release is published.
 RAW_SOURCE_URL="${VLSUB_BAZARR_PLUS_URL:-https://raw.githubusercontent.com/LavX/vlsub-bazarr-plus/main/vlsubcom.lua}"
+EXPECTED_SHA256="${VLSUB_BAZARR_PLUS_SHA256:-}"
 
 # Paths to install into, populated by detect_platform / detect_linux_targets.
 # Format: "label|absolute_path"
 TARGETS=()
+TEMP_FILE=""
+
+cleanup() {
+    if [ -n "${TEMP_FILE:-}" ] && [ -f "$TEMP_FILE" ]; then
+        rm -f "$TEMP_FILE"
+    fi
+}
+trap cleanup EXIT
+
+# Validate download URL scheme before making any network call
+validate_source_url() {
+    case "$RAW_SOURCE_URL" in
+        https://*)
+            ;;
+        *)
+            printf "%bError: Download URL must use https:// (got: %s)%b\n" "$RED" "$RAW_SOURCE_URL" "$NC"
+            exit 1
+            ;;
+    esac
+}
 
 # Check if curl is available
 if ! command -v curl &> /dev/null; then
-    printf "${RED}Error: curl is required but not installed.${NC}\n"
+    printf "%bError: curl is required but not installed.%b\n" "$RED" "$NC"
     echo "Please install curl and try again."
     echo ""
     echo "Install curl:"
@@ -58,7 +79,7 @@ detect_linux_targets() {
     fi
 
     if [ "$found_any" -eq 0 ]; then
-        printf "${YELLOW}⚠ No VLC install detected (vlc/flatpak/snap all absent).${NC}\n"
+        printf "%bWarning: No VLC install detected (vlc/flatpak/snap all absent).%b\n" "$YELLOW" "$NC"
         echo "Falling back to the standard per-user dir; VLC will pick it up if you"
         echo "install it later via your distro's package manager."
         TARGETS+=("Native (fallback)|$HOME/.local/share/vlc/lua/extensions")
@@ -67,7 +88,7 @@ detect_linux_targets() {
 
 # Detect platform and set installation target(s).
 detect_platform() {
-    case "$OSTYPE" in
+    case "${OSTYPE:-}" in
         darwin*)
             PLATFORM="macOS"
             TARGETS+=("macOS|$HOME/Library/Application Support/org.videolan.vlc/lua/extensions")
@@ -78,21 +99,21 @@ detect_platform() {
             ;;
         msys|cygwin|win*)
             PLATFORM="Windows"
-            if [ -n "$APPDATA" ]; then
+            if [ -n "${APPDATA:-}" ]; then
                 TARGETS+=("Windows|$APPDATA/vlc/lua/extensions")
             else
-                printf "${RED}Error: Cannot detect VLC extensions directory on Windows.${NC}\n"
+                printf "%bError: Cannot detect VLC extensions directory on Windows.%b\n" "$RED" "$NC"
                 echo "Please install manually by copying vlsubcom.lua to:"
-                echo "%APPDATA%\\vlc\\lua\\extensions\\"
+                printf '%s\n' "%APPDATA%\\vlc\\lua\\extensions\\"
                 exit 1
             fi
             ;;
         *)
-            printf "${RED}Error: Unsupported platform: $OSTYPE${NC}\n"
+            printf "%bError: Unsupported platform: %s%b\n" "$RED" "${OSTYPE:-unknown}" "$NC"
             echo "Supported platforms: macOS, Linux, Windows (Git Bash/WSL)"
             echo ""
             echo "For manual installation, copy vlsubcom.lua to your VLC extensions directory:"
-            echo "  Windows:       %APPDATA%\\vlc\\lua\\extensions\\"
+            printf '%s\n' "  Windows:       %APPDATA%\\vlc\\lua\\extensions\\"
             echo "  macOS:         ~/Library/Application Support/org.videolan.vlc/lua/extensions/"
             echo "  Linux native:  ~/.local/share/vlc/lua/extensions/"
             echo "  Linux flatpak: ~/.var/app/org.videolan.VLC/data/vlc/lua/extensions/"
@@ -104,12 +125,12 @@ detect_platform() {
 
 # Summarize detected targets before doing anything destructive.
 print_targets() {
-    printf "${BLUE}VLC install target(s):${NC}\n"
+    printf "%bVLC install target(s):%b\n" "$BLUE" "$NC"
     local t
     for t in "${TARGETS[@]}"; do
         local label="${t%%|*}"
         local path="${t#*|}"
-        printf "  • %s\n    %s\n" "$label" "$path"
+        printf "  - %s\n    %s\n" "$label" "$path"
     done
 }
 
@@ -119,20 +140,20 @@ check_vlc() {
     case "$PLATFORM" in
         "macOS")
             if [ -d "/Applications/VLC.app" ] || command -v vlc &> /dev/null; then
-                printf "${GREEN}✓ VLC found${NC}\n"
+                printf "%b[OK] VLC found%b\n" "$GREEN" "$NC"
             else
-                printf "${YELLOW}⚠ VLC not found.${NC}\n"
+                printf "%b[WARNING] VLC not found.%b\n" "$YELLOW" "$NC"
                 echo "Download VLC: https://www.videolan.org/vlc/download-macosx.html"
                 read -p "Continue installation anyway? (y/N): " -n 1 -r < /dev/tty || REPLY=""
                 echo
-                if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+                if [[ ! ${REPLY:-} =~ ^[Yy]$ ]]; then
                     exit 1
                 fi
             fi
             ;;
         "Linux")
             # detect_linux_targets already printed a warning if nothing was found.
-            printf "${GREEN}✓ Proceeding with %d target(s)${NC}\n" "${#TARGETS[@]}"
+            printf "%b[OK] Proceeding with %d target(s)%b\n" "$GREEN" "${#TARGETS[@]}" "$NC"
             ;;
         "Windows")
             echo "Please ensure VLC is installed from https://www.videolan.org/"
@@ -140,20 +161,60 @@ check_vlc() {
     esac
 }
 
-# Download the extension once into a temp file, then fan it out to all targets.
-download_to_temp() {
-    TEMP_FILE="$(mktemp)"
-    echo "Downloading VLSub Bazarr+..."
-    printf "${BLUE}From: $RAW_SOURCE_URL${NC}\n"
-
-    if curl -L -f -o "$TEMP_FILE" "$RAW_SOURCE_URL" --progress-bar; then
-        printf "${GREEN}✓ Download successful${NC}\n"
+# Compute SHA-256 hex digest of a file using sha256sum or shasum.
+compute_sha256() {
+    local file="$1"
+    if command -v sha256sum &> /dev/null; then
+        sha256sum "$file" | awk '{print $1}'
+    elif command -v shasum &> /dev/null; then
+        shasum -a 256 "$file" | awk '{print $1}'
     else
-        printf "${RED}✗ Download failed${NC}\n"
+        return 1
+    fi
+}
+
+# Download the extension once into a temp file, verify integrity, then fan it out.
+download_to_temp() {
+    validate_source_url
+    TEMP_FILE="$(mktemp)"
+    chmod 600 "$TEMP_FILE"
+    echo "Downloading VLSub Bazarr+..."
+    printf "%bFrom: %s%b\n" "$BLUE" "$RAW_SOURCE_URL" "$NC"
+
+    if curl --proto '=https' --proto-redir '=https' --tlsv1.2 \
+        -L -f --max-redirs 5 --connect-timeout 15 --max-time 60 \
+        -o "$TEMP_FILE" "$RAW_SOURCE_URL" --progress-bar; then
+        printf "%b[OK] Download successful%b\n" "$GREEN" "$NC"
+    else
+        printf "%b[ERROR] Download failed%b\n" "$RED" "$NC"
         echo "Please check your internet connection and try again."
         echo "Or download manually from: https://github.com/LavX/vlsub-bazarr-plus"
-        rm -f "$TEMP_FILE"
         exit 1
+    fi
+
+    # Basic payload sanity check to avoid overwriting VLC extensions with HTML error pages
+    if [ ! -s "$TEMP_FILE" ] || ! grep -q "function descriptor()" "$TEMP_FILE"; then
+        printf "%b[ERROR] Downloaded file does not appear to be a valid VLSub Lua extension.%b\n" "$RED" "$NC"
+        exit 1
+    fi
+
+    # Optional SHA-256 verification when VLSUB_BAZARR_PLUS_SHA256 is provided
+    if [ -n "$EXPECTED_SHA256" ]; then
+        local actual_sha256
+        if ! actual_sha256="$(compute_sha256 "$TEMP_FILE")"; then
+            printf "%b[ERROR] VLSUB_BAZARR_PLUS_SHA256 was set but neither sha256sum nor shasum is installed.%b\n" "$RED" "$NC"
+            exit 1
+        fi
+        local expected_lower actual_lower
+        expected_lower="$(printf '%s' "$EXPECTED_SHA256" | tr '[:upper:]' '[:lower:]')"
+        actual_lower="$(printf '%s' "$actual_sha256" | tr '[:upper:]' '[:lower:]')"
+        if [ "$actual_lower" != "$expected_lower" ]; then
+            printf "%b[ERROR] SHA-256 checksum mismatch.%b\n" "$RED" "$NC"
+            printf "  Expected: %s\n" "$expected_lower"
+            printf "  Actual:   %s\n" "$actual_lower"
+            exit 1
+        fi
+        printf "%b[OK] SHA-256 checksum verified%b\n" "$GREEN" "$NC"
     fi
 }
 
@@ -166,67 +227,67 @@ install_to_targets() {
         local dest="$dir/vlsubcom.lua"
 
         echo
-        printf "${BLUE}→ %s${NC}\n" "$label"
+        printf "%b-> %s%b\n" "$BLUE" "$label" "$NC"
         printf "  dir: %s\n" "$dir"
 
         if [ ! -d "$dir" ]; then
             mkdir -p "$dir"
-            printf "  ${GREEN}✓ Directory created${NC}\n"
+            printf "  %b[OK] Directory created%b\n" "$GREEN" "$NC"
         fi
 
         if [ -f "$dest" ]; then
-            local backup="$dest.backup.$(date +%Y%m%d_%H%M%S)"
+            local timestamp
+            timestamp="$(date +%Y%m%d_%H%M%S)"
+            local backup="$dest.backup.$timestamp"
             cp "$dest" "$backup"
-            printf "  ${GREEN}✓ Backup: %s${NC}\n" "$(basename "$backup")"
+            printf "  %b[OK] Backup: %s%b\n" "$GREEN" "$(basename "$backup")" "$NC"
         fi
 
         cp "$TEMP_FILE" "$dest"
         if [ "$PLATFORM" != "Windows" ]; then
             chmod 644 "$dest"
         fi
-        printf "  ${GREEN}✓ Installed${NC}\n"
+        printf "  %b[OK] Installed%b\n" "$GREEN" "$NC"
     done
-
-    rm -f "$TEMP_FILE"
 }
 
 # Show completion message
 show_completion() {
     echo
     echo "================================================"
-    printf "${GREEN}🎉 Installation Complete!${NC}\n"
+    printf "%bInstallation Complete!%b\n" "$GREEN" "$NC"
     echo "================================================"
     echo
-    printf "${BLUE}📁 Installed to:${NC}\n"
+    printf "%bInstalled to:%b\n" "$BLUE" "$NC"
     local t
     for t in "${TARGETS[@]}"; do
         local label="${t%%|*}"
         local dir="${t#*|}"
-        printf "  ${YELLOW}%s${NC}\n    %s/vlsubcom.lua\n" "$label" "$dir"
+        printf "  %b%s%b\n    %s/vlsubcom.lua\n" "$YELLOW" "$label" "$NC" "$dir"
     done
     echo
-    printf "${YELLOW}Next steps:${NC}\n"
-    printf "1. ${BLUE}Restart VLC Media Player${NC}\n"
-    printf "   • Native:  run ${YELLOW}vlc${NC}\n"
-    printf "   • Flatpak: run ${YELLOW}flatpak run org.videolan.VLC${NC}\n"
-    printf "   • Snap:    run ${YELLOW}snap run vlc${NC}\n"
-    printf "2. ${BLUE}Go to View → VLSub Bazarr+${NC}\n"
-    printf "3. ${BLUE}Open Config and set Bazarr+ Base URL + API Key${NC}\n"
-    printf "   ${GREEN}(Base URL example: http://your-bazarr-host:6767)${NC}\n"
+    printf "%bNext steps:%b\n" "$YELLOW" "$NC"
+    printf "1. %bRestart VLC Media Player%b\n" "$BLUE" "$NC"
+    printf "   - Native:  run %bvlc%b\n" "$YELLOW" "$NC"
+    printf "   - Flatpak: run %bflatpak run org.videolan.VLC%b\n" "$YELLOW" "$NC"
+    printf "   - Snap:    run %bsnap run vlc%b\n" "$YELLOW" "$NC"
+    printf "2. %bGo to View -> VLSub Bazarr+%b\n" "$BLUE" "$NC"
+    printf "3. %bOpen Config and set Bazarr+ Base URL + API Key%b\n" "$BLUE" "$NC"
+    printf "   %b(Base URL example: http://your-bazarr-host:6767)%b\n" "$GREEN" "$NC"
     echo
-    printf "${YELLOW}Support & Documentation:${NC}\n"
-    printf "• ${BLUE}Issues:${NC} https://github.com/LavX/vlsub-bazarr-plus/issues\n"
-    printf "• ${BLUE}Repo:${NC}   https://github.com/LavX/vlsub-bazarr-plus\n"
+    printf "%bSupport & Documentation:%b\n" "$YELLOW" "$NC"
+    printf "- %bIssues:%b https://github.com/LavX/vlsub-bazarr-plus/issues\n" "$BLUE" "$NC"
+    printf "- %bRepo:%b   https://github.com/LavX/vlsub-bazarr-plus\n" "$BLUE" "$NC"
     echo
-    printf "${BLUE}💡 To uninstall:${NC} delete vlsubcom.lua from any path above\n"
+    printf "%bTo uninstall:%b delete vlsubcom.lua from any path above\n" "$BLUE" "$NC"
     echo
 }
 
 # Main installation process
 main() {
-    printf "${BLUE}Platform detection...${NC}\n"
+    printf "%bPlatform detection...%b\n" "$BLUE" "$NC"
     detect_platform
-    printf "${GREEN}Platform: $PLATFORM${NC}\n"
+    printf "%bPlatform: %s%b\n" "$GREEN" "$PLATFORM" "$NC"
     echo
 
     print_targets
