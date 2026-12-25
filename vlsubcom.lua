@@ -1351,112 +1351,6 @@ end
 
 
 
--- IP-based geolocation detection using api.myip.com
-function detect_ip_based_locale(detected_locales)
-  vlc.msg.dbg("[VLSub] Attempting IP-based geolocation detection...")
-
-  local ip_api_url = "https://api.myip.com"
-
-  -- Use the same curl wrapper as other API calls
-  local client = Curl.new()
-  -- client:add_header("User-Agent", app_useragent)
-  client:set_timeout(10) -- Short timeout for IP detection
-  client:set_retries(1)  -- Single retry
-
-  local res = client:get(ip_api_url)
-
-  if not res then
-    vlc.msg.dbg("[VLSub] IP geolocation: No response from API")
-    return
-  end
-
-if not res or res.status ~= 200 then
-  local status = (res and res.status) or "N/A"
-  vlc.msg.dbg("[VLSub] IP geolocation: API request failed with status: " .. status)
-  return
-end
-
-  if not res.body or res.body == "" then
-    vlc.msg.dbg("[VLSub] IP geolocation: Empty response body")
-    return
-  end
-
-  -- Parse the JSON response
-  local ok, ip_data = pcall(json.decode, res.body, 1, true)
-  if not ok or not ip_data then
-    vlc.msg.dbg("[VLSub] IP geolocation: Failed to parse response: " .. (res.body or "no body"))
-    return
-  end
-
-  vlc.msg.dbg("[VLSub] IP geolocation result: " .. json.encode(ip_data, { indent = true }))
-
-  -- Extract country code and map to language
-  local country_code = ip_data.cc
-  local country_name = ip_data.country
-  local ip_address = ip_data.ip
-
-  if country_code and country_code ~= "" then
-    vlc.msg.dbg("[VLSub] Detected country from IP: " .. country_name .. " (" .. country_code .. ")")
-
-    -- Map country codes to primary languages
-    local country_language_map = {
-      -- Major countries with their primary languages
-      US = "en", GB = "en", AU = "en", CA = "en", NZ = "en", IE = "en", ZA = "en",
-      DE = "de", AT = "de", CH = "de",
-      FR = "fr", BE = "fr", CH = "fr", CA = "fr",
-      ES = "es", MX = "es", AR = "es", CO = "es", PE = "es", VE = "es", CL = "es",
-      IT = "it", CH = "it",
-      PT = "pt", BR = "pt",
-      RU = "ru", BY = "ru", KZ = "ru",
-      CN = "zh-cn", TW = "zh-tw", HK = "zh-ca", SG = "zh-cn",
-      JP = "ja",
-      KR = "ko",
-      NL = "nl", BE = "nl",
-      SE = "sv",
-      NO = "no",
-      DK = "da",
-      FI = "fi",
-      PL = "pl",
-      CZ = "cs",
-      SK = "sk", -- Slovakia -> Slovak
-      HU = "hu",
-      RO = "ro",
-      BG = "bg",
-      HR = "hr",
-      RS = "sr",
-      SI = "sl",
-      GR = "el",
-      TR = "tr",
-      UA = "uk",
-      IN = "hi", -- India (though many languages, Hindi is most common)
-      TH = "th",
-      VN = "vi",
-      ID = "id",
-      MY = "ms",
-      PH = "tl",
-      SA = "ar", AE = "ar", EG = "ar", MA = "ar",
-      IL = "he",
-      IR = "fa"
-    }
-
-    local primary_language = country_language_map[country_code]
-    if primary_language then
-      vlc.msg.dbg("[VLSub] Mapped country " .. country_code .. " to primary language: " .. primary_language)
-      table.insert(detected_locales, {source = "ip_geolocation", locale = primary_language})
-
-      -- For some countries, add country-specific locale
-      local country_specific = primary_language .. "_" .. country_code
-      table.insert(detected_locales, {source = "ip_country_specific", locale = country_specific})
-      vlc.msg.dbg("[VLSub] Also added country-specific locale: " .. country_specific)
-    else
-      vlc.msg.dbg("[VLSub] No language mapping found for country: " .. country_code)
-    end
-  else
-    vlc.msg.dbg("[VLSub] No country code in IP geolocation response")
-  end
-end
-
-
 -- Helper function to force user to stay in config until authenticated
 function force_config_until_authenticated()
   if not has_valid_authentication() then
@@ -4783,6 +4677,25 @@ function is_dir(path)
   return false
 end
 
+-- Safe shell argument escaping helpers for OS fallback commands
+local function shell_escape_posix(str)
+  if type(str) ~= "string" or str == "" or string.find(str, "%z") then
+    return nil
+  end
+  return "'" .. string.gsub(str, "'", "'\\''") .. "'"
+end
+
+local function shell_escape_windows(str)
+  if type(str) ~= "string" or str == "" then
+    return nil
+  end
+  -- Reject NUL, newlines, quotes, and cmd.exe metacharacters / variable expansion
+  if string.find(str, '[%z\r\n"%%!&|<>^]') then
+    return nil
+  end
+  return '"' .. str .. '"'
+end
+
 -- 5. FIXED: list_dir function - use VLC built-in directory operations
 function list_dir(path)
   if not path or trim(path) == "" then
@@ -4842,10 +4755,16 @@ function list_dir(path)
 
     if openSub.conf.os == "win" then
       -- Silent Windows directory listing
-      dir_list_cmd = io.popen('dir /b "' .. path .. '" 2>nul')
+      local escaped_path = shell_escape_windows(path)
+      if escaped_path then
+        dir_list_cmd = io.popen('dir /b ' .. escaped_path .. ' 2>nul')
+      end
     else
       -- Silent Unix directory listing
-      dir_list_cmd = io.popen('ls -1 "' .. path .. '" 2>/dev/null')
+      local escaped_path = shell_escape_posix(path)
+      if escaped_path then
+        dir_list_cmd = io.popen('ls -1 -- ' .. escaped_path .. ' 2>/dev/null')
+      end
     end
 
     if dir_list_cmd then
@@ -4929,9 +4848,15 @@ function mkdir_p(path)
   -- Method 3: Fallback to silent OS commands only if VLC methods fail
   if not is_dir(path) then
     if openSub.conf.os == "win" then
-      os.execute('mkdir "' .. path .. '" >nul 2>&1')
+      local escaped_path = shell_escape_windows(path)
+      if escaped_path then
+        os.execute('mkdir ' .. escaped_path .. ' >nul 2>&1')
+      end
     else
-      os.execute("mkdir -p '" .. path .. "' >/dev/null 2>&1")
+      local escaped_path = shell_escape_posix(path)
+      if escaped_path then
+        os.execute('mkdir -p -- ' .. escaped_path .. ' >/dev/null 2>&1')
+      end
     end
   end
 
