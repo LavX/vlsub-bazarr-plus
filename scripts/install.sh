@@ -273,7 +273,7 @@ show_completion() {
     printf "   - Snap:    run %bsnap run vlc%b\n" "$YELLOW" "$NC"
     printf "2. %bGo to View -> VLSub Bazarr+%b\n" "$BLUE" "$NC"
     printf "3. %bOpen Config and set Bazarr+ Base URL + API Key%b\n" "$BLUE" "$NC"
-    printf "   %b(Base URL example: http://your-bazarr-host:6767)%b\n" "$GREEN" "$NC"
+    printf "   %b(Base URL example: https://your-bazarr-host:6767)%b\n" "$GREEN" "$NC"
     echo
     printf "%bSupport & Documentation:%b\n" "$YELLOW" "$NC"
     printf "- %bIssues:%b https://github.com/LavX/vlsub-bazarr-plus/issues\n" "$BLUE" "$NC"

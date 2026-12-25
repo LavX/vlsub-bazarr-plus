@@ -181,7 +181,7 @@ Write-Host "NEXT STEPS:" -ForegroundColor Yellow
 Write-Host "1. Restart VLC Media Player" -ForegroundColor White
 Write-Host "2. Go to View -> VLSub Bazarr+" -ForegroundColor White
 Write-Host "3. Open Config and set Bazarr+ Base URL + API Key" -ForegroundColor White
-Write-Host "   (Base URL example: http://your-bazarr-host:6767)" -ForegroundColor Cyan
+Write-Host "   (Base URL example: https://your-bazarr-host:6767)" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "SUPPORT & DOCUMENTATION:" -ForegroundColor Yellow
 Write-Host "* Issues: https://github.com/LavX/vlsub-bazarr-plus/issues" -ForegroundColor Cyan
